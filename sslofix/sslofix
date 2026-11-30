@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 
-### BIG-IP SSL Orchestrator diagnostics and repair utility
+##
+# BIG-IP SSL Orchestrator diagnostics and repair utility
 
 # Version of current file.
-VERSION="1.0.11"
-
-# Updates
-## 20260604: Updated auth to support history expansion --> export BIGUSER='admin:password'
-
+VERSION="1.1"
 
 # Colors for messaging prompts.
 COLOR_ERR='\033[0;31m'
@@ -19,14 +16,13 @@ COLOR_NONE='\033[0m'
 # Defaults.
 DEFAULT_CONFIG_PROC_TIMEOUT_SECONDS=90
 
-# SSLo iAppLX prefix.
+# SSL Orchestrator iAppLX prefix.
 SSLO_IAPPLX_PREFIX="f5-iappslx-ssl-orchestrator"
 
-# SSLo references.
+# SSL Orchestrator references.
 SSLO_IAPP_REF="https://localhost/mgmt/shared/iapp"
 SSLO_CONFIG_PROC_BASE_REF="${SSLO_IAPP_REF}/processors"
 SSLO_CONFIG_PROC_REF="${SSLO_CONFIG_PROC_BASE_REF}/${SSLO_IAPPLX_PREFIX}"
-
 # Device identity file.
 DEVICE_ID_FILE="/config/f5-rest-device-id"
 
@@ -475,7 +471,7 @@ function diag_rest_device_states() {
     if [[ "${status}" != "${DEVICE_STATUS_ACTIVE}" ]]; then
         has_problems="true"
         log_warning "${LOG_LEVEL_WARN} Invalid status [${status}]" \
-            "for local device [${local_device_id}]," |
+            "for local device [${local_device_id}]," \
             "in local device group: ${local_device_group_json}"
     fi
 
@@ -654,7 +650,7 @@ function diag_rest_gossip_test() {
 
     # POST Echo state content locally.
     content="$(uuidgen)"
-    cmd="restcurl -X POST -d '{\"content\" = \"${content}\" }' ${url} | jq -r '.content'"
+    cmd="restcurl -X POST -d '{\"content\" : \"${content}\" }' ${url} | jq -r '.content'"
     result=$(run_cmd -o "${cmd}")
     log_debug "Local Echo state content: ${result}"
 
@@ -675,7 +671,7 @@ function diag_rest_gossip_test() {
 
     # POST Echo state content on remote HA peer.
     content="$(uuidgen)"
-    cmd="restcurl -X POST -d '{\"content\" = \"${content}\" }' ${url} | jq -r '.content'"
+    cmd="restcurl -X POST -d '{\"content\" : \"${content}\" }' ${url} | jq -r '.content'"
     result=$(run_cmd -o -r "${cmd}")
     log_debug "Remote HA peer [${ha_peer}] Echo state content: ${result}"
 
@@ -712,7 +708,7 @@ function diagnostic() {
         peer_platform_version=$(run_cmd -o -r "${cmd}")
 
         log_debug "Local platform version: ${local_platform_version}"
-        log_debug "Peer platform version: ${local_platform_version}"
+        log_debug "Peer platform version: ${peer_platform_version}"
     fi
 
     # Run diagnostics: MCP, REST.
@@ -728,17 +724,6 @@ function diagnostic() {
     fi
 }
 
-##
-# Checks if an item is found in a given array.
-#   $1: the element to look for
-#   $2: the array
-# Returns 0 if element has been found, 1 otherwise.
-#
-# Example: if in_array "foo" "${bar[@]}"; then ...
-in_array() {
-    for item in "${@:2}"; do [[ "${item}" == "${1}" ]] && return 0; done
-    return 1
-}
 
 ##
 # Runs a given command.
@@ -843,9 +828,6 @@ function sync_mcp() {
 
     local cmd
     local msg
-    local result
-    local local_device
-    local peer_device
 
     # For local-only repairs do not invoke MCP sync.
     if [[ "${is_local}" == "true" || "${is_standalone}" == "true" ]]; then
@@ -982,6 +964,10 @@ function sync_rest() {
 
     if [[ "${is_dryrun}" == "false" ]]; then
         sleep ${SLEEP_SECONDS}s
+
+	# Verify and repair REST device version and management address
+        # after restart to prevent stale data from surviving the sync.
+        verify_rest_device_info
 
         verify_blocks "-o"
         if [[ "${is_local}" == "false" && "${is_standalone}" == "false" ]]; then
@@ -1162,7 +1148,7 @@ function parse_targets() {
 }
 
 ##
-# Verifies the SSLo app running.
+# Verifies the SSL Orchestrator app running.
 #
 function verify_app() {
     local query_cmd
@@ -1171,7 +1157,7 @@ function verify_app() {
     local msg
     local url
 
-    msg="Checking SSLo package installed"
+    msg="Checking SSL Orchestrator package installed"
     url="shared/iapp/package-management-tasks"
     query_cmd="restcurl ${url} -X POST -d '{\"operation\":\"QUERY\"}' | jq -r .id"
 
@@ -1195,12 +1181,151 @@ function verify_app() {
 
     if [[ "${local_rpm_version}" != "${peer_rpm_version}" ]]; then
         has_problems="true"
-        log_warning "${LOG_LEVEL_SEVERE} Device SSLo RPM mismatch detected!\n" \
+        log_warning "${LOG_LEVEL_SEVERE} Device SSL Orchestrator RPM mismatch detected!\n" \
             "Local: ${local_rpm_version}\n" \
             "${ha_peer}: ${peer_rpm_version}"
-        log_warning "It is recommended that you verify and install the correct SSLo RPM\n" \
+        log_warning "It is recommended that you verify and install the correct SSL Orchestrator RPM\n" \
             "on device(s) as needed and then run this command with the --force option!"
         exit 1
+    fi
+}
+
+##
+# Verifies and repairs REST device information after a sync.
+#
+# After an upgrade (e.g. 17.5.x -> 21.x), the REST framework device group
+# tm-shared-all-big-ips may retain stale version and management address data
+# from the pre-upgrade state. This function reads the actual platform version
+# from /VERSION and the current management address from TMSH, then PATCHes
+# each device entry in the REST device group if they don't match.
+function verify_rest_device_info() {
+    local cmd
+    local msg
+    local url
+    local device_uuid
+    local platform_version
+    local platform_build
+    local rest_fw_version
+    local rest_version
+    local rest_build
+    local mgmt_address
+    local rest_mgmt_address
+
+    url="shared/resolver/device-groups/tm-shared-all-big-ips/devices"
+
+    # =============================================
+    # Verify local device
+    # =============================================
+    msg="Verifying REST device info"
+    log_info "${msg} locally..."
+
+    # Read platform version from /VERSION file.
+    cmd="awk '/^Version/{print\$2}' ${DEVICE_VERSION_FILE}"
+    platform_version=$(run_cmd -o "${cmd}")
+
+    cmd="awk '/^Build/{print\$2}' ${DEVICE_VERSION_FILE}"
+    platform_build=$(run_cmd -o "${cmd}")
+
+    # Read local device UUID.
+    cmd="cat ${DEVICE_ID_FILE}"
+    device_uuid=$(run_cmd -o "${cmd}")
+
+    # Read current management address from TMSH.
+    cmd="tmsh list cm device one-line | grep self-device | awk -F' management-ip ' '{print \$2}' | awk '{print \$1}'"
+    mgmt_address=$(run_cmd -o "${cmd}")
+
+    # Query the REST device entry.
+    cmd="restcurl ${url}/${device_uuid} | jq -r '.version'"
+    rest_version=$(run_cmd -o "${cmd}")
+
+    cmd="restcurl ${url}/${device_uuid} | jq -r '.build'"
+    rest_build=$(run_cmd -o "${cmd}")
+
+    cmd="restcurl ${url}/${device_uuid} | jq -r '.managementAddress'"
+    rest_mgmt_address=$(run_cmd -o "${cmd}")
+
+    rest_fw_version="${platform_version}-${platform_build}"
+
+    # PATCH version if stale.
+    if [[ "${rest_version}" != "${platform_version}" || "${rest_build}" != "${platform_build}" ]]; then
+        log_warning "Local REST device version [${rest_version}-${rest_build}]" \
+            "does not match platform version [${rest_fw_version}]. Repairing..."
+        cmd="restcurl -X PATCH -d '{\"version\": \"${platform_version}\", \"build\": \"${platform_build}\", \"restFrameworkVersion\": \"${rest_fw_version}\"}' ${url}/${device_uuid}"
+        run_cmd "${cmd}"
+        # Also update on peer's REST framework for immediate consistency.
+        if [[ "${is_local}" == "false" && "${is_standalone}" == "false" ]]; then
+            run_cmd -r "${cmd}"
+        fi
+        log_info "Local REST device version updated to ${rest_fw_version}."
+    fi
+
+    # PATCH management address if stale.
+    if [[ -n "${mgmt_address}" && "${rest_mgmt_address}" != "${mgmt_address}" ]]; then
+        log_warning "Local REST device managementAddress [${rest_mgmt_address}]" \
+            "does not match current address [${mgmt_address}]. Repairing..."
+        cmd="restcurl -X PATCH -d '{\"managementAddress\": \"${mgmt_address}\"}' ${url}/${device_uuid}"
+        run_cmd "${cmd}"
+        # Also update on peer's REST framework for immediate consistency.
+        if [[ "${is_local}" == "false" && "${is_standalone}" == "false" ]]; then
+            run_cmd -r "${cmd}"
+        fi
+        log_info "Local REST device managementAddress updated to ${mgmt_address}."
+    fi
+
+    # =============================================
+    # Verify peer device
+    # =============================================
+    if [[ "${is_local}" == "false" && "${is_standalone}" == "false" ]]; then
+        log_info "${msg} on remote HA peer [${ha_peer}]..."
+
+        # Read peer platform version.
+        cmd="awk '/^Version/{print\$2}' ${DEVICE_VERSION_FILE}"
+        platform_version=$(run_cmd -o -r "${cmd}")
+
+        cmd="awk '/^Build/{print\$2}' ${DEVICE_VERSION_FILE}"
+        platform_build=$(run_cmd -o -r "${cmd}")
+
+        # Read peer device UUID.
+        cmd="cat ${DEVICE_ID_FILE}"
+        device_uuid=$(run_cmd -o -r "${cmd}")
+
+        # Read peer management address from TMSH.
+        cmd="tmsh list cm device one-line | grep self-device | awk -F' management-ip ' '{print \$2}' | awk '{print \$1}'"
+        mgmt_address=$(run_cmd -o -r "${cmd}")
+
+        # Query the peer REST device entry (from the local perspective).
+        cmd="restcurl ${url}/${device_uuid} | jq -r '.version'"
+        rest_version=$(run_cmd -o "${cmd}")
+
+        cmd="restcurl ${url}/${device_uuid} | jq -r '.build'"
+        rest_build=$(run_cmd -o "${cmd}")
+
+        cmd="restcurl ${url}/${device_uuid} | jq -r '.managementAddress'"
+        rest_mgmt_address=$(run_cmd -o "${cmd}")
+
+        rest_fw_version="${platform_version}-${platform_build}"
+
+        # PATCH version if stale.
+        if [[ "${rest_version}" != "${platform_version}" || "${rest_build}" != "${platform_build}" ]]; then
+            log_warning "Peer REST device version [${rest_version}-${rest_build}]" \
+                "does not match platform version [${rest_fw_version}]. Repairing..."
+            cmd="restcurl -X PATCH -d '{\"version\": \"${platform_version}\", \"build\": \"${platform_build}\", \"restFrameworkVersion\": \"${rest_fw_version}\"}' ${url}/${device_uuid}"
+            run_cmd "${cmd}"
+            # Also update on peer's REST framework for immediate consistency.
+            run_cmd -r "${cmd}"
+            log_info "Peer REST device version updated to ${rest_fw_version}."
+        fi
+
+        # PATCH management address if stale.
+        if [[ -n "${mgmt_address}" && "${rest_mgmt_address}" != "${mgmt_address}" ]]; then
+            log_warning "Peer REST device managementAddress [${rest_mgmt_address}]" \
+                "does not match current address [${mgmt_address}]. Repairing..."
+            cmd="restcurl -X PATCH -d '{\"managementAddress\": \"${mgmt_address}\"}' ${url}/${device_uuid}"
+            run_cmd "${cmd}"
+            # Also update on peer's REST framework for immediate consistency.
+            run_cmd -r "${cmd}"
+            log_info "Peer REST device managementAddress updated to ${mgmt_address}."
+        fi
     fi
 }
 
@@ -1218,8 +1343,9 @@ function verify_blocks() {
     local sslo_blocks_json
     local sslo_json
     local sslo_json2
+    local save_response
 
-    msg="Verifying all SSLo blocks on"
+    msg="Verifying all SSL Orchestrator blocks on"
 
     if [[ "${1}" == "-o -r" ]]; then
         suffix="remote HA peer [${ha_peer}]"
@@ -1263,90 +1389,90 @@ function verify_blocks() {
         fi
     fi
 
-    # Retrieve all SSLo blocks (gather only relevant information).
+    # Retrieve all SSL Orchestrator blocks (gather only relevant information).
     sslo_blocks_json=$(echo "${all_blocks_json}" | jq -r "[.items[] | \
         select(.configurationProcessorReference.link | startswith(\"${SSLO_CONFIG_PROC_REF}\")) | \
         {id, name, state, configProcessorTimeoutSeconds, configurationProcessorReference}]")
     count=$(echo "${sslo_blocks_json}" | jq -r ". | length")
-    msg="SSLo blocks (total): ${count}"
+    msg="SSL Orchestrator blocks (total): ${count}"
     log_debug "${msg}"
 
-    # Retrieve SSLo templates.
+    # Retrieve SSL Orchestrator templates.
     output=$(echo "${sslo_blocks_json}" | jq -r ".[] | \
         select(.state == \"TEMPLATE\") | .name")
     count=$(echo "${output}" | sed "/^\s*$/d" | wc -l)
-    msg="SSLo templates: ${count}"
+    msg="SSL Orchestrator templates: ${count}"
     log_debug "${msg}"
 
-    # Retrieve healthy SSLo blocks (no templates).
+    # Retrieve healthy SSL Orchestrator blocks (no templates).
     sslo_json=$(echo "${sslo_blocks_json}" | jq -r "[.[] | \
         select(.state != \"ERROR\" and .state != \"TEMPLATE\") | \
         {name, state, configurationProcessorReference}]")
 
-    # Healthy SSLo general settings.
+    # Healthy SSL Orchestrator general settings.
     output=$(echo "${sslo_json}" | jq -r ".[] | \
         select(.configurationProcessorReference.link | \
         endswith(\"${SSLO_IAPPLX_PREFIX}-general-settings\")) | .name")
     count=$(echo "${output}" | sed "/^\s*$/d" | wc -l)
-    msg="SSLo general settings: ${count}"
+    msg="SSL Orchestrator general settings: ${count}"
     log_debug "${msg}"
-    
-    # Healthy SSLo topologies.
+
+    # Healthy SSL Orchestrator topologies.
     output=$(echo "${sslo_json}" | jq -r ".[] | \
         select(.configurationProcessorReference.link | \
         endswith(\"${SSLO_IAPPLX_PREFIX}-topology\")) | .name")
     count=$(echo "${output}" | sed "/^\s*$/d" | wc -l)
-    msg="SSLo topologies: ${count}"
+    msg="SSL Orchestrator topologies: ${count}"
     log_debug "${msg}"
 
-    # Healthy SSLo services.
+    # Healthy SSL Orchestrator services.
     output=$(echo "${sslo_json}" | jq -r ".[] | \
         select(.configurationProcessorReference.link | \
         endswith(\"${SSLO_IAPPLX_PREFIX}-service\")) | .name")
     count=$(echo "${output}" | sed "/^\s*$/d" | wc -l)
-    msg="SSLo services: ${count}"
+    msg="SSL Orchestrator services: ${count}"
     log_debug "${msg}"
 
-    # Healthy SSLo service chains.
+    # Healthy SSL Orchestrator service chains.
     output=$(echo "${sslo_json}" | jq -r ".[] | \
         select(.configurationProcessorReference.link | \
         endswith(\"${SSLO_IAPPLX_PREFIX}-service-chain\")) | .name")
     count=$(echo "${output}" | sed "/^\s*$/d" | wc -l)
-    msg="SSLo service chains: ${count}"
+    msg="SSL Orchestrator service chains: ${count}"
     log_debug "${msg}"
 
-    # Healthy SSLo security policies.
+    # Healthy SSL Orchestrator security policies.
     output=$(echo "${sslo_json}" | jq -r ".[] | \
         select(.configurationProcessorReference.link | \
         endswith(\"${SSLO_IAPPLX_PREFIX}-policy\")) | .name")
     count=$(echo "${output}" | sed "/^\s*$/d" | wc -l)
-    msg="SSLo security policies: ${count}"
+    msg="SSL Orchestrator security policies: ${count}"
     log_debug "${msg}"
 
-    # Healthy SSLo configurations.
+    # Healthy SSL Orchestrator configurations.
     output=$(echo "${sslo_json}" | jq -r ".[] | \
         select(.configurationProcessorReference.link | \
         endswith(\"${SSLO_IAPPLX_PREFIX}-tls\")) | .name")
     count=$(echo "${output}" | sed "/^\s*$/d" | wc -l)
-    msg="SSLo configurations: ${count}"
+    msg="SSL Orchestrator configurations: ${count}"
     log_debug "${msg}"
 
-    # Healthy SSLo networks.
+    # Healthy SSL Orchestrator networks.
     output=$(echo "${sslo_json}" | jq -r ".[] | \
         select(.configurationProcessorReference.link | \
         endswith(\"${SSLO_IAPPLX_PREFIX}-network\")) | .name")
     count=$(echo "${output}" | sed "/^\s*$/d" | wc -l)
-    msg="SSLo networks: ${count}"
+    msg="SSL Orchestrator networks: ${count}"
     log_debug "${msg}"
 
-    # Bad SSLo blocks: ERROR state.
+    # Bad SSL Orchestrator blocks: ERROR state.
     sslo_json=$(echo "${sslo_blocks_json}" | jq "[.[] | \
         select(.state == \"ERROR\") | \
         select((.name | startswith(\"proxy-f5-ssl-orchestrator\")) or \
         (.name | startswith(\"sslo_ob_\"))) | \
         {id, name, state}]")
 
-    # Bad SSLo blocks: in BINDING state.
+    # Bad SSL Orchestrator blocks: in BINDING state.
     sslo_json2=$(echo "${sslo_blocks_json}" | jq "[.[] | \
         select(.state == \"BINDING\") | \
         {id, name, state}]")
@@ -1354,7 +1480,7 @@ function verify_blocks() {
     # Merge the two JSON arrays (proxy/ERROR state with BINDING state).
     sslo_json=$(jq --argjson arr1 "${sslo_json}" --argjson arr2 "${sslo_json2}" -n "\$arr2 + \$arr1")
 
-    # Bad SSLo block IDs.
+    # Bad SSL Orchestrator block IDs.
     mapfile -t ids < <(echo "${sslo_json}" | jq -r ".[] | .id")
     count=${#ids[@]}
 
@@ -1364,12 +1490,12 @@ function verify_blocks() {
         if [[ "${is_diagnostic}" == "true" ]]; then
             msg="Found ${count} block(s) in bad state on $suffix!"
             log_warning "${msg}"
-            # Bad SSLo block names.
+            # Bad SSL Orchestrator block names.
             output=$(echo "${sslo_json}" | jq -r ".[] | [.name, .state] | \"\(.[0]) [\(.[1])]\"")
             log_debug "\n${output}"
         else
             if [[ "${is_diagnostic}" == "false" ]]; then
-                # SSLo block IDs in ERROR state.
+                # SSL Orchestrator block IDs in ERROR state.
                 mapfile -t ids < <(echo "${sslo_json}" | jq -r ".[] | select(.state == \"ERROR\") | .id")
                 count=${#ids[@]}
 
@@ -1383,7 +1509,7 @@ function verify_blocks() {
                     done
                 fi
 
-                # SSLo block IDs in BINDING state.
+                # SSL Orchestrator block IDs in BINDING state.
                 mapfile -t ids < <(echo "${sslo_json}" | jq -r ".[] | select(.state == \"BINDING\") | .id")
                 count=${#ids[@]}
 
@@ -1401,7 +1527,7 @@ function verify_blocks() {
                     done
                 fi
 
-                # SSLo block IDs in UNBINDING state.
+                # SSL Orchestrator block IDs in UNBINDING state.
                 mapfile -t ids < <(echo "${sslo_json}" | jq -r ".[] | select(.state == \"UNBINDING\") | .id")
                 count=${#ids[@]}
 
@@ -1422,7 +1548,7 @@ function verify_blocks() {
         fi
     fi
 
-    # Retrieve SSLo blocks with config processor timeout smaller than minimum allowed.
+    # Retrieve SSL Orchestrator blocks with config processor timeout smaller than minimum allowed.
     # Some exceptions are needed.
     sslo_json=$(echo "${sslo_blocks_json}" | jq "[.[] | \
         select(.name | endswith(\"f5-ssl-orchestrator-topology-CREATE\") | not) | \
@@ -1430,7 +1556,7 @@ function verify_blocks() {
         select(.configProcessorTimeoutSeconds < ${deploy_timeout}) | \
         {id, name, configProcessorTimeoutSeconds}]")
 
-    # IDs of SSLo blocks with low config processor timeout.
+    # IDs of SSL Orchestrator blocks with low config processor timeout.
     mapfile -t ids < <(echo "${sslo_json}" | jq -r ".[] | .id")
     count=${#ids[@]}
 
@@ -1443,7 +1569,7 @@ function verify_blocks() {
             msg="Found ${count} blocks with low config processor timeouts on"
             log_warning "${msg} ${suffix}!"
 
-            # SSLo block names and timeouts.
+            # SSL Orchestrator block names and timeouts.
             output=$(echo "${sslo_json}" | jq -r ".[] | \
                 [.name, .configProcessorTimeoutSeconds] | \
                 \"\(.[0]): \(.[1])s\"")
@@ -1459,33 +1585,30 @@ function verify_blocks() {
         fi
     fi
 
-    # if [[ ! -z ${username} && ! -z ${password} ]]; then
-    #     msg="Saving current block state on ${suffix}..."
-    #     log_info "${msg}"
+    if [[ "${is_save_blocks}" == "true" ]]; then
+        local rest_user
 
-    #     cmd="restcurl -u ${username}:${password} ${SSLO_IAPP_REF}/f5-iappslx-ssl-orchestrator/mcpBlockIO -X POST -d '{\"operation\": \"save\"}'"
-    #     login_response=$(run_cmd $1 "${cmd}" | jq .command)
-    #     if [[ ${login_response} == "null" ]]; then
-    #         log_warning "Failed to save current block state on ${suffix}..."
-    #     fi
-    # fi
-    if [[ ! -z ${username} && ! -z ${password} ]]; then
         msg="Saving current block state on ${suffix}..."
         log_info "${msg}"
-        sleep 15
-        if [[ "$1" == "-r" ]]; then
-            login_response=$(${REMOTE_SSH_CMD} "curl -sk -u '${BIGUSER}' -H 'Content-Type: application/json' -X POST -d '{\"operation\": \"save\"}' https://localhost/mgmt/shared/iapp/f5-iappslx-ssl-orchestrator/mcpBlockIO" | jq .command)
-        else
-            login_response=$(curl -sk -u "${BIGUSER}" -H "Content-Type: application/json" -X POST -d '{"operation": "save"}' "https://localhost/mgmt/shared/iapp/f5-iappslx-ssl-orchestrator/mcpBlockIO" | jq .command)
+
+        # 'who am i' reports the original login user (even under su); empty without a tty.
+        rest_user=$(who am i 2>/dev/null | awk '{print $1}' || true)
+        if [[ -z "${rest_user}" ]]; then
+            #return root
+            rest_user=$(whoami)
         fi
-        if [[ ${login_response} == "null" ]]; then
+
+        cmd="restcurl -u ${rest_user}: ${SSLO_IAPP_REF}/f5-iappslx-ssl-orchestrator/mcpBlockIO -X POST -d '{\"operation\": \"save\"}'"
+        # Empty covers null/missing .command, non-JSON output and restcurl/ssh failures.
+        save_response=$(run_cmd $1 "${cmd}" | jq -r '.command // empty' 2>/dev/null)
+        if [[ -z "${save_response}" ]]; then
             log_warning "Failed to save current block state on ${suffix}..."
         fi
     fi
 }
 
 function show_usage() {
-    echo -e "BIG-IP SSLo diagnostics and repair utility"
+    echo -e "BIG-IP SSL Orchestrator diagnostics and repair utility"
     echo -e "Usage: ${PROG} [OPTIONS]..."
     echo -e "\t -d, --dryrun \t\t\t Dry-run (simulation) mode"
     echo -e "\t -D, --devicegroup NAME \t Specifies the HA device group name"
@@ -1561,32 +1684,6 @@ function validate_input() {
     fi
 }
 
-function request_credentials() {
-    while true; do
-        # echo "Please enter your BIG-IP Admin account credentials."
-        # IFS= read -p 'Enter Username: ' username
-        # IFS= read -s -p 'Enter Password: ' password
-        # echo ""
-        if [[ -z "${BIGUSER:-}" ]]; then
-            echo
-            echo "The user:pass must be set in an environment variable. Exiting."
-            echo " export BIGUSER='admin:password'"
-            echo
-            exit 1
-        fi
-        username="${BIGUSER%%:*}"
-        password="${BIGUSER#*:}"
-
-        # cmd="restcurl -u ${username}:${password} ${SSLO_IAPP_REF}/blocks"
-        cmd="restcurl -u "${BIGUSER}" ${SSLO_IAPP_REF}/blocks"
-        login_response=$(run_cmd -o "${cmd}" | jq .selfLink)
-        if [[ ${login_response} == '"https://localhost/mgmt/shared/iapp/blocks"' ]]; then
-            return
-        fi
-        log_error "The credentials provided appear to be invalid."
-    done
-}
-
 # # # # # # # # # #
 # Main entry point.
 # # # # # # # # # #
@@ -1613,8 +1710,7 @@ peer_device_id=""
 peer_device_group_json=""
 peer_platform_version=""
 sync_targets=( "${SYNC_TARGETS_DEFAULT[@]}" )
-username=""
-password=""
+is_save_blocks="false"
 
 # Parse input parameters.
 parse_input "$@"
@@ -1632,7 +1728,7 @@ else
         required_version="16.1.0"
         local_version=$(awk '/^Version/{print $2}' ${DEVICE_VERSION_FILE} | paste -sd-)
         if [[ "$(printf '%s\n' "${required_version}" "${local_version}" | sort -V | head -n1)" = "${required_version}" ]]; then
-            request_credentials
+            is_save_blocks="true"
         fi
     fi
     sync
